@@ -110,6 +110,50 @@ fn headless_x11_round_trip() {
                 format: "x-special/gnome-copied-files".into(),
                 data: format!("copy\n{uri}").into_bytes(),
             });
+            // A screenshot tool's portal clip carries image bytes and a URI
+            // list together. The file branch must keep the image reachable.
+            let fixture = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(fixture.path(), &png).unwrap();
+            let uri = ssh_clipboard::filebundle::path_to_uri(fixture.path());
+            let mut mixed = vec![
+                Representation {
+                    item: 0,
+                    format: "image/png".into(),
+                    data: png.clone(),
+                },
+                Representation {
+                    item: 0,
+                    format: "text/uri-list".into(),
+                    data: uri.as_bytes().to_vec(),
+                },
+            ];
+            ssh_clipboard::filebundle::attach_bundle(&mut mixed, 1_000_000).unwrap();
+            // The daemon materializes incoming bundles before applying; mirror
+            // that here so the published file view points at the local copy.
+            let local_clip = ssh_clipboard::filebundle::materialize(uuid::Uuid::new_v4(), &mixed).unwrap();
+            let applied = clipboard.apply(&local_clip).await.unwrap();
+            let image = applied
+                .representations
+                .iter()
+                .find(|r| r.format == "image/png")
+                .expect("image representation was dropped by the file branch");
+            assert_eq!(image.data, png);
+            gtk_read(image);
+            let local_uri = local_clip
+                .iter()
+                .find(|r| r.format == "text/uri-list")
+                .expect("materialized clip lost its file reference");
+            let received = ssh_clipboard::filebundle::parse_uri_list(&local_uri.data);
+            assert_ne!(received[0].as_path(), fixture.path());
+            gtk_read(local_uri);
+            // The file view only mirrors the image, so capture sends the image
+            // alone instead of echoing a file copy back through the mesh.
+            assert!(
+                !applied
+                    .representations
+                    .iter()
+                    .any(|r| r.format == "text/uri-list")
+            );
             // Exercise the real X11 owner, not just a MIME serialization unit
             // test. Finder bundles must become local, encoded file references.
             let source = tempfile::tempdir().unwrap();
