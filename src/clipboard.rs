@@ -309,13 +309,7 @@ impl NativeClipboard {
         {
             let mut offered = representations
                 .iter()
-                .filter(|r| {
-                    !is_internal_marker(&r.format)
-                        && !is_sensitive_marker(&r.format)
-                        && !r.format.trim().is_empty()
-                        && !is_file_format(&r.format)
-                        && r.format != "application/x-kde-cutselection"
-                })
+                .filter(|r| publishable_non_file_format(&r.format))
                 .cloned()
                 .collect::<Vec<_>>();
             offered.extend(linux_files::representations(&[path
@@ -346,7 +340,21 @@ impl NativeClipboard {
         }
         #[cfg(target_os = "linux")]
         if !native_files.is_empty() {
-            let representations = linux_files::representations(&native_files);
+            let mut representations = representations
+                .iter()
+                .filter(|r| publishable_non_file_format(&r.format))
+                .cloned()
+                .collect::<Vec<_>>();
+            representations.extend(linux_files::representations(&native_files));
+            if representations.iter().any(|r| is_image_format(&r.format)) {
+                // Capture falls back to sending the synthesized file unless
+                // this marker keeps the snapshot image-only.
+                representations.push(Representation {
+                    item: 0,
+                    format: image_file::MARKER.into(),
+                    data: vec![1],
+                });
+            }
             if let Some(owner) = &self.x11_owner {
                 owner.publish(representations)?;
                 return self
@@ -534,6 +542,16 @@ fn is_file_format(format: &str) -> bool {
     )
 }
 
+/// A payload representation that survives next to file-manager formats: image
+/// bytes and text, but no sender paths, bundle data, or internal markers.
+fn publishable_non_file_format(format: &str) -> bool {
+    !is_internal_marker(format)
+        && !is_sensitive_marker(format)
+        && !format.trim().is_empty()
+        && !is_file_format(format)
+        && format != "application/x-kde-cutselection"
+}
+
 fn is_image_format(format: &str) -> bool {
     matches!(
         format,
@@ -666,6 +684,27 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_publication_keeps_image_representations_and_drops_sender_paths() {
+        let kept = ["image/png", "public.png", "text/plain"];
+        for format in kept {
+            assert!(publishable_non_file_format(format), "{format} must survive");
+        }
+        let dropped = [
+            "text/uri-list",
+            "x-special/gnome-copied-files",
+            "x-special/nautilus-clipboard",
+            "application/x-kde-cutselection",
+            image_file::MARKER,
+            BUNDLE_FORMAT,
+            "x-kde-passwordManagerHint",
+            "  ",
+        ];
+        for format in dropped {
+            assert!(!publishable_non_file_format(format), "{format} must be dropped");
+        }
+    }
 
     #[test]
     fn aliases_are_additive_and_preserve_original_bytes() {
